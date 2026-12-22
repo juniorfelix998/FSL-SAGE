@@ -3,15 +3,22 @@ defaults:
 
 name: dsl_aux
 
+# SIV-A (p.5): SGD, momentum 0.9, lr 0.001, for the client model M_b, the aux
+# head C_a and the server model M_t (Alg.1 L11-12 eta_b, L20 eta_t; one value
+# given). Weight decay is NOT SPECIFIED -> 1e-4, from the co-author's script
+# (juniorfelix998/sl-fl-dgl sl_dsl.py). No lr schedule (none in either).
+lr: 0.001
+momentum: 0.9
+weight_decay: 0.0001
+
 # NOTE: no `aux_loss_weight`. The paper (SIII-C) sets lambda = 0 -- the client's
 # auxiliary loss is its ONLY objective, with no server gradient to weight it
 # against -- so a relative weight has no meaning here.
 #
-# NOTE: this method is non-federated per the paper (single client/server split,
-# no weight aggregation across clients) -- num_clients=1 is the paper-faithful
-# run configuration. num_clients>1 is structurally supported by this harness
-# (each client trains fully independently, nothing shared) but is a degenerate
-# extension beyond the paper's own setting.
+# NOTE: the multi-client protocol is NOT SPECIFIED in the paper. With
+# num_clients > 1 one shared M_b + C_a is relayed client to client (as in the
+# co-author's script), charged as weights.client_relay; num_clients=1 is the
+# paper's N = 1 setting and charges no weight traffic.
 #
 # NOTE: the auxiliary head is NOT taken from `model/auxiliary` -- DSLAux
 # installs the paper's single-FC head itself (SIV-A); see src/algos/dsl_aux.py.

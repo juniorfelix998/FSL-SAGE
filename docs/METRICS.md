@@ -96,8 +96,8 @@ completely different reasons:
 
 | Method | Weights | Why |
 |---|---|---|
-| DSL-Aux, HOSL | **0** | Every client owns an independently constructed model that is never shared, averaged, or handed on. Nothing crosses the wire. Physically zero. |
-| Vanilla-SL | **the relay** | Never aggregates either -- but it *relays* one client-side model from each client to the next. Movement without aggregation still costs bytes. |
+| HOSL | **0** | Every client owns an independently constructed model that is never shared, averaged, or handed on. Nothing crosses the wire. Physically zero. |
+| Vanilla-SL, DSL-Aux | **the relay** | Never aggregate either -- but they *relay* one client-side model (DSL-Aux: M_b + its aux head C_a) from each client to the next. Movement without aggregation still costs bytes. (DSL-Aux's paper gives no multi-client protocol; the relay is the co-author's script's reading, NOT SPECIFIED in the paper. 0 with one client.) |
 | HO-SFL | **≈ 0** | Also shares one model, but prices its synchronization as the paper's dimension-free scalar + seed exchange rather than as a model transfer: per iteration P seeds down, P scalars up, P averaged scalars down (4 B each), plus catch-up for missed iterations. (0.04 was the old port's figure, from one lump charge per round.) |
 
 **Vanilla-SL's relay used to be charged zero, and that was a bug.**
@@ -217,7 +217,7 @@ A row that violates its signature is a bug, not a finding.
 | Vanilla-SL | > 0 | `client_relay` only | never aggregates, but relays one model client-to-client |
 | CSE-FSL | **0** | > 0 | local aux head; uploads only every `q`-th batch |
 | FSL-SAGE | **0** | > 0 | surrogate synthesises the cut gradient; aux charged download-only |
-| DSL-Aux | **0** | **0** | decoupled *and* genuinely shares nothing (see §6) |
+| DSL-Aux | **0** | `client_relay` only | decoupled; relays M_b + C_a client-to-client (see §6) |
 | Han-et-al (LGL-SL) | **0** | > 0, `client_*` + `aux_*` only | local losses both sides; act + labels up every batch; server-copy FedAvg on the main server (0) |
 | FedSplitX | **0** | > 0 | aux losses at the stem, layer1, layer2 (M=3, all on the client at the middle cut); smashed data of all D_k sent once per round |
 | HOSL | **0** | **0** | zeroth-order, shares nothing; **2Q+1 `act_up` and 2Q `scalar_down` per batch** |
@@ -492,7 +492,7 @@ algorithm, and it was previously implemented backwards.
 - **Obs. 2 / 3 / 4** — communication falls ~50%; peak memory up to 58%;
   per-epoch runtime is *moderately higher*.
 
-### The corrected implementation (`src/algos/dsl_aux.py:122`)
+### The corrected implementation (`DSLAux.client_step` in `src/algos/dsl_aux.py`)
 
 ```python
 with self.phase('client', i):          # client phase OPENS and CLOSES
@@ -521,7 +521,7 @@ with self.phase('server', i):
 | Obs. 2 | only act_up + labels_up charged | Comm-cut ≈ half Vanilla-SL's |
 | Obs. 3 | client phase closes before server phase | `held_across_cut == 0`, lower system peak |
 | §IV-A | single linear head | small `client_param_mem_mb` |
-| non-federated | `aggregate()` averages nothing | `comm_load_weights == 0` |
+| no aggregation; multi-client NOT SPECIFIED | `aggregate()` averages nothing, charges the M_b + C_a relay | `comm_load_weights` = relay only (0 with one client) |
 | Obs. 4 | extra aux forward/backward | Latency *above* Vanilla-SL |
 
 ### How it was wrong
@@ -546,6 +546,12 @@ tracker.log_comm(features, "fwd")
 ```
 
 ### Measured result
+
+> **Superseded configuration.** This table was measured when `dsl_aux` gave each
+> client an independent model (Weights = 0) and inherited the harness's Adam.
+> It now relays one shared M_b + C_a (charged as `weights.client_relay`) and
+> uses the paper's SGD (lr 0.001, momentum 0.9, wd 1e-4); see
+> `docs/DSL_AUX_BREAKDOWN.md`. The cut and memory mechanism below is unchanged.
 
 ResNet-18 / MNIST / middle cut / IID / 2 clients / 1 round / seed 200, CPU --
 `dsl_aux` and `vanilla_sl` on an otherwise identical config:
@@ -590,7 +596,7 @@ Four things in this table are worth reading carefully:
 ### Locked in by tests
 Against a Vanilla-SL run on an identical config: `cut.grad_down` is zero; cut
 total equals Vanilla-SL's minus the gradient half; cut traffic is ~50% of
-Vanilla-SL's; no weight traffic; system peak strictly below Vanilla-SL's. A
+Vanilla-SL's; weight traffic is the M_b + C_a relay only (none with one client); system peak strictly below Vanilla-SL's. A
 regression to plain SL cannot pass silently.
 
 ---

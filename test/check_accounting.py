@@ -506,7 +506,7 @@ def test_comm_closed_form():
     check_eq("DSL-Aux cut.act_up", last(bd, 'cut.act_up'), R * one_round)
     check_eq("DSL-Aux cut.grad_down is ZERO (no gradient crosses back)",
              last(bd, 'cut.grad_down'), 0)
-    check_eq("DSL-Aux charges no weight traffic (non-federated)",
+    check_eq("DSL-Aux (1 client) charges no weight traffic (nothing moves)",
              res_dsl.comm_load_weights[-1], 0)
     # the paper's ~50% claim, stated exactly. Paired against Vanilla-SL on an
     # IDENTICAL config (same client count), so the only difference is the
@@ -766,11 +766,11 @@ ZERO_ORDER_CLIENTS = ('hosl', 'ho_sfl', 'mu_splitfed')
 NO_CLIENT_GRAD = ('hosl', 'mu_splitfed')
 # non-federated methods, so weight traffic must be zero
 # Methods that move NO model at all -- every client owns an independent copy
-# that is never shared, averaged, or handed on. `vanilla_sl` is deliberately NOT
-# here: it also never aggregates, but it relays one shared model between clients,
-# which is a real transfer. "Does it aggregate?" is the wrong question; "does a
-# model cross the wire?" is the right one.
-NON_FEDERATED = ('dsl_aux', 'hosl')
+# that is never shared, averaged, or handed on. `vanilla_sl` and `dsl_aux` are
+# deliberately NOT here: they also never aggregate, but they relay one shared
+# client model between clients, which is a real transfer. "Does it aggregate?"
+# is the wrong question; "does a model cross the wire?" is the right one.
+NON_FEDERATED = ('hosl',)
 # MATCHED ROUNDS: no method may skip batches. ho_sfl and mu_splitfed used to do
 # real work only at (j,k)==(0,0), which made a "round" mean 1 optimizer step for
 # them and 24 for everyone else. The benchmark now defines a round as one local
@@ -1406,6 +1406,59 @@ def test_han_locloss():
     check("Han: reversed client order gives the same client model", same)
 
 
+# ==============================================================================
+def test_dsl_aux():
+    """DSL-Aux (arXiv:2601.19261v2), reimplementation: closed-form bytes per
+    category with the shared-model relay, the paper's optimizer, the paper's
+    single-FC head, and the paper rows."""
+    print("\n[12] DSL-Aux (decoupled SL, auxiliary loss)")
+    from utils.utils import calculate_load
+
+    M, N, B, R = 3, 10, 4, 2
+    bs_list = batch_sizes(N, B)
+    # SIV-A: one FC on the flattened z (+ softmax), installed by the method
+    head_bytes = (CUT_CHANNELS * CUT_HW * CUT_HW * NUM_CLASSES + NUM_CLASSES) * 4
+    relay_bytes = calculate_load(TinyClient()) + head_bytes
+
+    cfg, res = build_run('dsl_aux', M, N, B, R)
+    bd = res.comm_breakdown
+    check_eq("DSL-Aux cut.act_up (every mini-batch, Alg.1 L8)",
+             last(bd, 'cut.act_up'), R * M * sum(act_bytes(b) for b in bs_list))
+    check_eq("DSL-Aux cut.labels_up (every mini-batch, Alg.1 L15)",
+             last(bd, 'cut.labels_up'),
+             R * M * sum(label_bytes(b) for b in bs_list))
+    check_eq("DSL-Aux cut.grad_down is ZERO (Sec. III-B)",
+             last(bd, 'cut.grad_down'), 0)
+    check_eq("DSL-Aux relay of M_b + C_a: N handovers per round",
+             last(bd, 'weights.client_relay'), R * M * relay_bytes)
+    check_eq("DSL-Aux weights are the relay and nothing else",
+             res.comm_load_weights[-1], R * M * relay_bytes)
+    check_eq("DSL-Aux cut + weights == total",
+             res.comm_load_cut[-1] + res.comm_load_weights[-1],
+             res.comm_load[-1])
+    check_paper_rows("DSL-Aux", res)
+
+    # one shared M_b, C_a and optimizer pair across clients (the relay)
+    c0 = res.client_list[0]
+    check("DSL-Aux: every client trains the same M_b and C_a",
+          all(c.model is c0.model and c.auxiliary_model is c0.auxiliary_model
+              and c.optimizer is c0.optimizer for c in res.client_list))
+    # SIV-A: the head is a single Linear on the flattened cut
+    lins = [m for m in c0.auxiliary_model.modules() if isinstance(m, nn.Linear)]
+    check("DSL-Aux: aux head is ONE Linear(flattened z -> classes)",
+          len(lins) == 1 and lins[0].in_features == CUT_CHANNELS * CUT_HW * CUT_HW
+          and lins[0].out_features == NUM_CLASSES)
+    # SIV-A: SGD lr 0.001 momentum 0.9; wd 1e-4 (NOT SPECIFIED, co-author script)
+    for name, opt in (('client', c0.optimizer),
+                      ('aux', c0.auxiliary_model.optimizer),
+                      ('server', res.server.optimizer)):
+        g = opt.param_groups[0]
+        check(f"DSL-Aux {name} optimizer is SGD lr 0.001 momentum 0.9 wd 1e-4",
+              isinstance(opt, torch.optim.SGD) and g['lr'] == 0.001
+              and g['momentum'] == 0.9 and g['weight_decay'] == 1e-4,
+              f"{type(opt).__name__} {g}")
+
+
 def main():
     print("=" * 74)
     print("Measurement-layer checks (communication + per-side memory)")
@@ -1421,6 +1474,7 @@ def main():
     test_ho_sfl_iteration()
     test_fedsplitx_hetero()
     test_han_locloss()
+    test_dsl_aux()
 
     print("\n" + "=" * 74)
     if FAILURES:

@@ -1,53 +1,86 @@
 # ------------------------------------------------------------------------------
 # DSL-Aux -- "Decoupled Split Learning via Auxiliary Loss"
-# (Zihad, Owino, Tang & Huang, arXiv:2601.19261).
+# (Zihad, Owino, Tang & Huang, arXiv:2601.19261v2).
 #
-# PROVENANCE: AI-assisted no-code reimplementation per CLAUDE.md's rule for
-# methods without a released implementation. It follows the PAPER directly --
-# Algorithm 1 (p. 3) and the training procedure in SIII-B -- cross-checked
-# against the `train_dgl` function of the partial third-party reference
-# juniorfelix998/sl-fl-dgl (`cifar-100/sl/split-2/sl_dsl.py`), which likewise
-# logs only a forward transmission at the cut ("DGL has NO backward comm from
-# Server to Client").
+# PROVENANCE: AI-ASSISTED NO-CODE REIMPLEMENTATION (CLAUDE.md): the paper
+# releases no code. It follows the PAPER -- Algorithm 1 (p.3), SIII-B/C and the
+# setup in SIV-A (p.4-5). The co-author's experiment script
+# juniorfelix998/sl-fl-dgl@6173161 `cifar-10/sl/split-2/sl_dsl.py` (`train_dgl`)
+# was used only as a cross-check, and only for what the paper leaves open (the
+# multi-client relay, weight decay). Its bugs are NOT ported:
+#   * its aux MLP's first Linear is swapped for a new one on the first forward
+#     (hardcoded in_size=8/input_features=64 are wrong at split-2), AFTER the
+#     optimizer was built, so that layer never trains;
+#   * it builds 3 conv blocks in the aux net that forward() never uses;
+#   * it counts neither the labels nor the client-model relay.
+# Not yet checked against the paper's own numbers (Fig. 4, ResNet-110 /
+# CIFAR); that reproduction is a separate task.
 #
-# WHAT MAKES THIS METHOD DECOUPLED (and what an earlier revision of this file
-# got backwards): the server computes dL/dz internally, but SIII-B is explicit
-# that "this gradient is NOT transmitted to the client. It is only used for the
-# server's weight updates", and SIII-C fixes lambda = 0 "to avoid any BP signals
-# from the server to the client". So:
-#   * the client's ONLY training signal is its local auxiliary loss;
-#   * nothing is charged to `cut.grad_down` -- the cut carries activations
-#     (and labels, since the global loss is evaluated server-side) one way only;
-#   * the client finishes its backward BEFORE the server runs, so it holds no
-#     autograd graph across the cut.
-# These are exactly the paper's two headline claims (Obs. 2: ~50% less
-# communication than conventional SL, since the backward half disappears;
-# Obs. 3: up to 58% lower peak client memory, since no activations are retained
-# for a cross-cut backward pass). Both are asserted in test/check_accounting.py.
+# LINE MAP (Algorithm 1 -> code)
+#   L1-2   epochs / mini-batches            -> the shared loop (_run_fl_algorithm)
+#   L4-6   z = M_b(x), y~ = C_a(z)          -> client_step, phase('client')
+#   L8     send {z_i} to the server         -> client_step: charge_cut_activation
+#          (labels too: L15 needs y_i at the server, footnote 1 p.1)
+#                                           -> client_step: charge_cut_labels
+#   L9-12  L_aux, grads, client + C_a steps
+#          (both with eta_b)                -> client_step, phase('client')
+#   L14-20 server forward, L, step on theta_t;
+#          dL/dz is NOT sent (SIII-B;
+#          lambda = 0, SIII-C)              -> client_step, phase('server'),
+#                                              on z.detach(); no charge_cut_gradient
+#   L23    return M_b, M_t, C_a; inference  -> full_model = M_t(M_b(x)), C_a dropped
+#   (N>1)  the next client continues from
+#          the previous one's M_b, C_a      -> __init__ (one shared M_b, C_a,
+#                                              optimizers); aggregate() charges
+#                                              the relay
 #
-# Note the paper also predicts DSL is *slower* per epoch than conventional SL
-# (Obs. 4) -- the auxiliary head's forward/backward is extra client-side
-# compute. A latency BELOW vanilla SL's would mean the aux head is not running.
+# NOT SPECIFIED by the paper (our choice)
+#   * multi-client protocol for N = 5/10: sequential relay of ONE shared M_b and
+#     C_a, client i -> i+1, plus the wrap back to client 0 (N handovers per
+#     round, same rule as vanilla_sl; none when N = 1). This is what the co-author's script does
+#     (one model, one optimizer pair across clients). Charged as
+#     weights.client_relay, one transmission of M_b + C_a per handover.
+#   * weight decay: 1e-4 (the co-author's script); the paper gives only
+#     SGD, momentum 0.9, lr 0.001 (SIV-A). One lr for eta_b and eta_t.
+#   * lr schedule: none (none in the paper or the script).
+#   * C_a input: z flattened (SIV-A: "a single fully-connected layer that maps
+#     the activations z to 10/100 classes, plus a softmax layer"); no pooling.
+#   * C_a init: N(0, 0.05) for weight and bias (LinearGradScalarAuxiliaryModel).
+#   * L_aux: cross-entropy (implied by the softmax), as log_softmax + NLL.
+#   * labels: sent with every batch.
+#   * server step order: strictly after the client step, as in the box (the
+#     text's "in parallel" would not change the bytes or the per-device memory).
+#     The server therefore trains on z computed before the client's L11 step.
+#   * dL/dz at the server: SIII-B says the server "internally compute[s]" it;
+#     it is never used or sent, so we do not form it (z.detach(), as in the
+#     co-author's script). 0 bytes either way; the server skips one unused
+#     input-gradient (128x4x4 x B floats) of compute and memory.
+#   * E epochs vs rounds: the paper's E = 50 epochs maps to rounds x one local
+#     epoch per client (benchmark protocol).
+#   * data partition and visiting order: per the benchmark (IID shards; clients
+#     0..N-1 in turn each round, the shared loop's order).
+#   * BatchNorm: train-mode batch statistics on the batched forward (Alg.1 L4's
+#     per-sample loop is notation).
 #
-# AUXILIARY HEAD: SIV-A specifies "a single fully-connected layer that maps the
-# activations z to 10/100 classes, plus a softmax layer". This file therefore
-# REPLACES the harness's default auxiliary model (which for `model=resnet18` is
-# a whole mirrored ResNet stage, orders of magnitude larger than the paper's
-# head and a serious distortion of both the client-memory and latency columns)
-# with `LinearGradScalarAuxiliaryModel` -- literally `nn.Linear` + log_softmax.
-# Its input width is derived from a dummy forward through the client model, so
-# it is correct at every cut (shallow/middle/deep) without hardcoding.
+# DIFFERENCES FROM THE PAPER (benchmark protocol, docs/METRICS.md)
+#   * ResNet-18 middle cut (client = stem, layer1, layer2; z = 128x4x4) instead
+#     of ResNet-110 with 12/17/26 client blocks. The paper's "middle" (17 of 54
+#     blocks) is still inside Stage 1, ~31% depth.
+#   * MNIST 32x32x3, 10 clients, batch 256, 11 rounds instead of CIFAR, batch
+#     128, 50 epochs. Batch 128 is an optional notebook cell.
+#   * Labels and the relay are charged; the paper's Fig. 5 counts neither.
 #
-# NON-FEDERATED: the paper is a single client/server split with no cross-client
-# aggregation, so `aggregate()` averages nothing and `comm_load_weights` stays 0
-# for the whole run -- per CLAUDE.md's metric definition ("~=0 for non-federated
-# methods"). `num_clients=1` is the paper-faithful configuration.
+# WHY IT IS DECOUPLED: the client's only training signal is its local L_aux and
+# it finishes its backward BEFORE the server runs, so nothing is charged to
+# cut.grad_down and no client graph is held across the cut. These are the
+# paper's Obs. 2 (~50% less cut traffic than conventional SL) and Obs. 3 (lower
+# peak client memory), both asserted in test/check_accounting.py. The paper also
+# predicts DSL is slower per epoch than conventional SL (Obs. 4): the aux head is
+# extra client compute.
 # ------------------------------------------------------------------------------
-import time
 import torch
 
 from algos import register_algorithm, FLAlgorithm
-from models import config_optimizer
 from models.aux_models.simple_conv import LinearGradScalarAuxiliaryModel
 
 # ------------------------------------------------------------------------------
@@ -56,10 +89,34 @@ class DSLAux(FLAlgorithm):
 
     def __init__(self, *args, **kwargs):
         super(DSLAux, self).__init__(*args, **kwargs)
-        # non-federated: no aggregation ever happens, so `aggregated_client`
-        # just needs to exist for full_model()/eval_mode() from round 0.
-        self.aggregated_client = self.clients[0].model
         self.__install_paper_auxiliary_head()
+
+        # NOT SPECIFIED (N > 1): one shared M_b and C_a relayed client to
+        # client, as in vanilla_sl.py. Aliasing one object across clients is
+        # the simulation of the handover; aggregate() charges it.
+        shared_model = self.clients[0].model
+        shared_aux = self.clients[0].auxiliary_model
+
+        # SIV-A: SGD, lr 0.001, momentum 0.9; weight decay NOT SPECIFIED -> 1e-4
+        # (co-author's script); no lr schedule. Alg.1 L11-12 use eta_b for both
+        # M_b and C_a; L20 uses eta_t, given the same value.
+        sgd = lambda params: torch.optim.SGD(
+            params, lr=float(self.cfg.get('lr', 0.001)),
+            momentum=float(self.cfg.get('momentum', 0.9)),
+            weight_decay=float(self.cfg.get('weight_decay', 1e-4)))
+        client_opt = sgd(shared_model.parameters())
+        shared_aux.set_optimizer_lr_scheduler(sgd(shared_aux.parameters()))
+        for c in self.clients:
+            c.model = shared_model
+            c.auxiliary_model = shared_aux
+            # drop the harness-default aux's optimizer so that model can be freed
+            c.aux_optimizer = shared_aux.optimizer
+            c.optimizer = client_opt
+            c.lr_scheduler = None
+        self.server.optimizer = sgd(self.server.model.parameters())
+        self.server.lr_scheduler = None
+
+        self.aggregated_client = shared_model
 
     # -- paper SIV-A: a single FC layer + softmax at the cut ---------------
     def __install_paper_auxiliary_head(self):
@@ -84,32 +141,19 @@ class DSLAux(FLAlgorithm):
             self.clients[0].model.train(was_training[0])
             self.server.model.train(was_training[1])
 
-        for c in self.clients:
-            head = LinearGradScalarAuxiliaryModel(
-                n_input=n_input, n_output=n_output,
-                server=self.server, device=self.device,
-            ).to(self.device)
-            head.set_optimizer_lr_scheduler(
-                config_optimizer(head.parameters(), c.optimizer_options)
-            )
-            c.auxiliary_model = head
-
-        # every client starts from the same head, as elsewhere in the harness
-        for c in self.clients[1:]:
-            c.auxiliary_model.load_state_dict(
-                self.clients[0].auxiliary_model.state_dict()
-            )
+        self.clients[0].auxiliary_model = LinearGradScalarAuxiliaryModel(
+            n_input=n_input, n_output=n_output,
+            server=self.server, device=self.device,
+        ).to(self.device)
 
     def full_model(self, x):
         return self.server.model(self.aggregated_client(x))
 
     def special_models_train_mode(self, t):
-        for c in self.clients:
-            c.auxiliary_model.train()
+        self.clients[0].auxiliary_model.train()
 
     def special_models_eval_mode(self):
-        for c in self.clients:
-            c.auxiliary_model.eval()
+        self.clients[0].auxiliary_model.eval()
 
     # the local auxiliary classifier head is resident on the client device
     def client_side_modules(self, i):
@@ -117,6 +161,12 @@ class DSLAux(FLAlgorithm):
 
     def client_side_optimizers(self, i):
         return [self.clients[i].optimizer, self.clients[i].auxiliary_model.optimizer]
+
+    def server_side_extra_memory(self):
+        # One server model, and each uploaded z is consumed by the server step
+        # of the same batch: a parallel server would hold nothing more than
+        # one client's work.
+        return []
 
     # -- Algorithm 1 -------------------------------------------------------
     def client_step(self, rd_cl_ep_it, x, y):
@@ -145,11 +195,12 @@ class DSLAux(FLAlgorithm):
         # --- Alg. 1 L8: send activations (one way, no gradient returns) ---
         smashed_data = z.detach()
         self.charge_cut_activation(smashed_data)
-        self.charge_cut_labels(y)     # the global loss is evaluated server-side
+        self.charge_cut_labels(y)     # L15: the global loss is evaluated server-side
 
-        # --- Alg. 1 L13-L21: server forward + backward for its OWN weights -
-        # dL/dz is computed here but never transmitted (SIII-B), so there is no
-        # `charge_cut_gradient` and no backward into the client.
+        # --- Alg. 1 L13-L20: server forward + backward for its OWN weights -
+        # dL/dz is never transmitted (SIII-B), and since it is unused it is not
+        # even formed (z is detached): no `charge_cut_gradient`, no backward
+        # into the client.
         with self.phase('server', i):
             self.server.optimizer.zero_grad()
             out = self.server.model(smashed_data)
@@ -164,10 +215,17 @@ class DSLAux(FLAlgorithm):
         }
 
     def aggregate(self):
-        # non-federated: no cross-client averaging of model or auxiliary
-        # weights -- each client keeps training its own independent copy.
-        t0 = time.time()
-        self.aggregated_client = self.clients[0].model
-        return {'client_agg_compute_time': time.time() - t0}
+        # Nothing is averaged (the paper has no aggregation), but the shared
+        # M_b + C_a move from each client to the next and once more back to
+        # client 0 for the next round: num_clients one-way handovers per round,
+        # one transmission of both modules each. With a single client (the
+        # paper's N = 1) the model never leaves it, so nothing is charged.
+        if len(self.clients) < 2:
+            return {}
+        relayed = torch.nn.ModuleList(
+            [self.aggregated_client, self.clients[0].auxiliary_model])
+        for _ in self.clients:
+            self.charge_weights_relay(relayed)
+        return {}
 
 # ------------------------------------------------------------------------------

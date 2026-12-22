@@ -66,6 +66,15 @@ def _sampled_per_round(s):
     return s['S'] * s['rounds']
 
 
+def _relay_handovers(s):
+    '''Sequential-SL relay of one shared client model: client i -> i+1 and the
+    wrap back to client 0, so N handovers per round; none with one client
+    (nothing moves). DSL-Aux: NOT SPECIFIED in the paper, the co-author's
+    script relays one model.'''
+    n = s['num_clients']
+    return 0 if n < 2 else n * s['rounds']
+
+
 def _never(s):
     return 0
 
@@ -214,6 +223,28 @@ PAPER_COMPONENTS = {
             ('W5', f'{SERVER_FEDAVG_NAME} (per-client w_S,k copies)',
              'Step 4b, p.4: w_S = 1/K sum w_S,k on the main server, which holds every copy -> no network traffic',
              ('weights.server_up', 'weights.server_down'), _never, 'Weights'),
+        ],
+    },
+    'dsl_aux': {
+        'paper': 'DSL-Aux, Zihad, Owino, Tang & Huang, arXiv:2601.19261v2 (reimplementation, no public code)',
+        'rows': [
+            ('C1', 'Cut activations z of each mini-batch, client -> server',
+             'Alg.1 L8, p.3: "Send {z_i} to server"; N x R x batches per round',
+             ('cut.act_up',), _every_batch, 'Cut'),
+            ('C2', 'Labels y with each mini-batch, client -> server',
+             'Alg.1 L15-18: the server computes L with y_i; footnote 1, p.1 (labels shared in SL); not counted in Fig. 5; N x R x batches per round',
+             ('cut.labels_up',), _every_batch, 'Cut'),
+            ('C3', 'Gradient dL/dz at the cut, server -> client',
+             'Sec. III-B, p.3: "this gradient is not transmitted to the client"; lambda = 0, Sec. III-C -> never sent',
+             ('cut.grad_down',), _never, 'Cut'),
+            ('W1', 'Shared client model M_b + aux head C_a, client i -> client i+1 (relay)',
+             'NOT SPECIFIED (paper gives no protocol for N = 5/10); sequential relay as in the co-author\'s script; N x R handovers (0 if N = 1)',
+             ('weights.client_relay',), _relay_handovers, 'Weights'),
+            ('W2', 'FedAvg of client / aux / server models',
+             'No aggregation anywhere in the paper -> never sent',
+             ('weights.client_up', 'weights.client_down', 'weights.aux_up',
+              'weights.aux_down', 'weights.server_up', 'weights.server_down'),
+             _never, 'Weights'),
         ],
     },
     'mu_splitfed': {

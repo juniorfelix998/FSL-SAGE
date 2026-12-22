@@ -24,10 +24,11 @@
 # 2018), and `num_clients` handovers per round, counting the wrap back to client
 # 0 that begins the next round, which is a real transfer in a continuing run.
 #
-# Note this is NOT the same situation as `dsl_aux` / `hosl`, which also report
-# zero weight traffic. Those give every client an independently constructed
-# model and genuinely never share or move one, so zero is physically correct
-# there. The distinguishing question is not "does it aggregate?" but "does a
+# Note this is NOT the same situation as `hosl`, which reports zero weight
+# traffic: it gives every client an independently constructed model and
+# genuinely never shares or moves one, so zero is physically correct there.
+# (`dsl_aux` relays its shared client model + aux head and charges it the same
+# way as here.) The distinguishing question is not "does it aggregate?" but "does a
 # model cross the wire?".
 # ------------------------------------------------------------------------------
 import torch
@@ -105,7 +106,7 @@ class VanillaSL(FLAlgorithm):
         # server model. But the sequential relay moves that client model from
         # each client to the next, and once more to hand back to client 0 for
         # the next round, so `num_clients` one-way handovers are due per round.
-        # See the header note on why this is charged where dsl_aux/hosl are not.
+        # See the header note on why this is charged where hosl's is not.
         self.charge_weights_relay(
             self.aggregated_client, n_handovers=len(self.clients)
         )

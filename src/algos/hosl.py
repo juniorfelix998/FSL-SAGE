@@ -24,7 +24,7 @@
 # difference. `num_clients=1` is this method's paper-faithful configuration,
 # per its own single-client framing; running with more clients in this
 # harness just means each trains an independent, unaggregated copy (same
-# pattern as this harness's other non-federated methods, e.g. dsl_aux.py).
+# pattern; contrast dsl_aux.py / vanilla_sl.py, which relay one shared model).
 # ------------------------------------------------------------------------------
 import time
 import numpy as np
