@@ -37,8 +37,9 @@
 # Differences from the original port (changed after review):
 #   - Aggregation after EVERY iteration, as in Alg.1 (was: once per local
 #     epoch, i.e. 24 client steps between aggregations).
-#   - Client sampling (`sampled_clients`, default 5 of 10 = the paper's 50%
-#     partial participation, p.8). Each iteration takes one batch from each of
+#   - Client sampling (`sampled_clients`, default 10 of 10: all clients every
+#     iteration, as every benchmark method uses all 10; the paper's 50% partial
+#     participation, p.8, is sampled_clients=5). Each iteration takes one batch from each of
 #     K clients drawn at random among the clients with batches left this round
 #     (fair sampling: every client still uses all its data every round, like
 #     every other method). K = 1 runs one client per iteration (client_step),
@@ -68,9 +69,11 @@
 #   - Labels: the Split Server holds y (p.3) -> sent with h every batch.
 #   - Round = one batch per sampled client, then Eq.7 (Alg.1 literal), not one
 #     local epoch.
-#   - Sampling the 50%: K = 5 drawn uniformly among clients with batches left
-#     (fair sampling); a group shrinks below K at the end of a round when
-#     fewer clients have batches left.
+#   - Participation: the benchmark uses all 10 clients per iteration (K = 10,
+#     decided with the user 2026-12-22, like every method); the paper's 50%
+#     (K = 5) is the optional cell. With K < 10 the K are drawn uniformly
+#     among clients with batches left (fair sampling); a group shrinks below K
+#     at the end of a round when fewer clients have batches left.
 #   - L11 "broadcasts x_c to all clients": charged as one pull per sampled
 #     client per iteration (L3), not a broadcast to all 10 after every
 #     iteration (that reading adds >= 2,640 client-model downloads per run).
@@ -227,7 +230,7 @@ class MU_SplitFed(FLAlgorithm):
         self.aggregated_client = copy.deepcopy(self.clients[0].model)
         self.aggregated_server = copy.deepcopy(self.server.model)
 
-        # Alg.1: clients sampled per iteration (paper: 50% of 10 = 5)
+        # Alg.1: clients per iteration (benchmark: all 10; paper: 50% = 5)
         self.K = int(self.cfg.get('sampled_clients', 1))
         self.group_log = []
         self._agg_time = 0.0
@@ -247,7 +250,7 @@ class MU_SplitFed(FLAlgorithm):
 
     def server_side_extra_memory(self):
         params, grads = module_static_bytes(self.servers[0].model)
-        others = max(self.K - 1, 0)
+        others = max(min(self.K, len(self.clients)) - 1, 0)   # groups never exceed N
         return [{
             'item': f'server copies of the other {others} sampled clients (params)',
             'mb': others * (params + grads) / 1024 ** 2,

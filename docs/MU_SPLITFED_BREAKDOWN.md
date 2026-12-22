@@ -26,7 +26,7 @@ ResNet-18 split:
 
 | Paper | What happens | Code (`group_step`) | Charged as |
 |---|---|---|---|
-| p.4 "a subset of clients", p.8 "10 clients … 50% partial" | 5 of 10 clients per step, fair sampling | `_run_grouped_round` in `src/algos/__init__.py` | – |
+| p.4 "a subset of clients", p.8 "10 clients … 50% partial" | benchmark: all 10 clients per step (`sampled_clients: 10`); the paper's 5 of 10 is the optional cell | `_run_grouped_round` in `src/algos/__init__.py` | – |
 | Alg.1 L3 | each sampled client pulls the global x_c; the server starts its copy from x_s | pull | `weights.client_down` |
 | Eq.4, Alg.1 L5 | client: clean h, h⁺, h⁻ (forward only), sent with the labels | forwards | `cut.act_up` × 3, `cut.labels_up` |
 | Eq.5, Alg.1 L6-8 | τ = 2 server steps on that client's copy, on the clean h | server steps | – |
@@ -51,7 +51,7 @@ from the paper's proof, as both codebases do.
 | 2 or 3 embeddings per batch | Alg.1 L5 lists h⁺, h⁻; p.4 and Eq.5 need h | 3 (h, h⁺, h⁻) |
 | How labels reach the server | p.3: the Split Server holds y | sent with h every batch (`cut.labels_up`) |
 | What a round is | Alg.1: one sample ξ per round; Table 1 says "epochs" | one batch per sampled client, then Eq.7 |
-| Choosing the 50% | not said | 5 drawn uniformly among the clients with batches left (fair sampling) |
+| Participation per step | 50% (5 of 10), choice of the 5 not said | **all 10** (benchmark, like every method); with `sampled_clients=5`, 5 drawn uniformly among the clients with batches left (fair sampling) |
 | Learning rates | Table 6 (η_c = 0.005 < η_s = 0.01, η_g = 0.3); Thm 4.1/4.3 need η_c = τη_s, Cor. 4.4 sets η_g = √(τM); p.5 writes η_s^t, η_c^t | Table 6, constant; τ = 2 from p.8 and Table 1 |
 | Momentum, weight decay, schedule | none mentioned | none (plain ZO-SGD) |
 | "On the fly" overlap (p.4-5) | the server starts on h while h± are in flight | run sequentially: changes time only, not bytes or the result |
@@ -85,7 +85,7 @@ Our total: 16,220,160,000 + 5,280,000 (labels) + 10,560 (δ) + 14,467,453,440 =
 | | Original port | Now |
 |---|---|---|
 | Aggregation | once per round (24 client steps between aggregations) | after **every step**, as in Alg.1 |
-| Client sampling | all 10 clients, one after another | 5 of 10 per step (fair sampling) |
+| Client sampling | all 10 clients, one after another | all 10 per step (2026-12-22; was 5 of 10 per step, now the optional cell) |
 | Client model traffic | one round trip per client per round | one pull + one upload per client batch (L3, L11) |
 | Server-copy averaging | charged as Server-model FedAvg | not charged: the paper averages them inside the Split Server |
 | Init | ImageNet-pretrained, frozen BatchNorm | random, like every method |
