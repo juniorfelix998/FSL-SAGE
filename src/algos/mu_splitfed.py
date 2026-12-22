@@ -8,8 +8,9 @@
 # a `cezo_fl` package that is not in the repository). The vision baseline here
 # is therefore ported from the third-party ResNet-18 reimplementation in
 # HKU-WILL-Lab/HO-SFL (HO_SFL_CV/src/runner/mu_splitfed_runner.py), and checked
-# step by step against the paper. Label it a reimplementation wherever it is
-# reported.
+# step by step against the paper. The commit ported from was not recorded;
+# upstream HEAD at the 2026-12-22 audit: 862648ccdc2a84119b4fbd67d4fa3ab0d0c43db6.
+# Label it a third-party port (reimplementation) wherever it is reported.
 #
 # VISION ADAPTATION. MU-SplitFed itself uses no LoRA and no LLM-specific loss:
 # it is full-parameter zeroth-order (ZO) training. So it maps directly onto
@@ -29,9 +30,9 @@
 #   L11    each client uploads its model; Eq.7 (as in the paper's proof; the
 #          printed sign is a typo): x <- x + eta_g * mean over S of (x_m - x),
 #          for the client models AND the server copies (eta_g = lr_g = 0.3)
-# No activation gradient ever crosses the cut. Hyperparameters are the paper's
-# Table 6: tau = 2, mu = 0.005, lr_c = 0.005, lr_s = 0.01, lr_g = 0.3, one
-# perturbation (P = 1).
+# No activation gradient ever crosses the cut. Hyperparameters: Table 6 (p.32)
+# mu = lambda = 0.005, lr_c = 0.005, lr_s = 0.01, lr_g = 0.3; tau = 2 from p.8
+# and Table 1; one perturbation (P = 1, the main text).
 #
 # Differences from the original port (changed after review):
 #   - Aggregation after EVERY iteration, as in Alg.1 (was: once per local
@@ -48,10 +49,48 @@
 #     charged under the benchmark's older convention.)
 #   - Random init (use_pretrained/freeze_bn = false), the same as every method
 #     in the benchmark; BatchNorm trains in train mode (as in the reference).
+#   - (2026-12-22 audit) The direction u is uniform on the sqrt(d)-sphere, as
+#     in Eq.3 (was: Gaussian, as in both codebases). `zo_dist`.
+#   - (2026-12-22 audit) Only the client's clean forward h moves its BatchNorm
+#     running stats; the h+/h- forwards' updates are undone (was: all three
+#     moved them, as in the reference). `bn_restore_client`.
+#   zo_dist=gaussian bn_restore_client=false reproduces the earlier port
+#   bit-exactly.
+#
+# NOT SPECIFIED by the paper (our choice):
+#   - Perturbations per step P: 1 (the main text; P appears only in the proofs).
+#   - BN running stats under the +/- forwards (Eq.3 is silent): client restores
+#     them (only the clean h counts, as in HO-SFL); the server has no clean
+#     forward, so its stats move with all its forwards (the 2*tau of Eq.5 and
+#     the two on h+/h- of Eq.6).
+#   - u spans the trainable parameters only (not BN buffers); d = d_c or d_s.
+#   - 2 or 3 embeddings: Alg.1 L5 lists h+, h-; p.4 and Eq.5 need h -> 3 sent.
+#   - Labels: the Split Server holds y (p.3) -> sent with h every batch.
+#   - Round = one batch per sampled client, then Eq.7 (Alg.1 literal), not one
+#     local epoch.
+#   - Sampling the 50%: K = 5 drawn uniformly among clients with batches left
+#     (fair sampling); a group shrinks below K at the end of a round when
+#     fewer clients have batches left.
+#   - L11 "broadcasts x_c to all clients": charged as one pull per sampled
+#     client per iteration (L3), not a broadcast to all 10 after every
+#     iteration (that reading adds >= 2,640 client-model downloads per run).
+#   - Eq.7 weight: w_m = 1/|S| over the sampled clients (Eq.7 prints 1/M with
+#     all M taking part); with 1/M the global step would be halved.
+#   - Eq.7 is applied to every floating-point state entry, including the BN
+#     running mean/var (x + eta_g * mean delta); the integer batch counter
+#     keeps the global value. Eq.7 itself speaks of parameters only.
+#   - Eq.7 sign: "+" (proof form); the printed "-" would undo the update.
+#   - Learning rates: Table 6 (lr_c = 0.005 < lr_s = 0.01), not the theory's
+#     lr_c = tau * lr_s or eta_g = sqrt(tau M); constants, although p.5 writes
+#     eta_s^t, eta_c^t. No momentum/decay/schedule.
+#   - Evaluation: the global x_c^T + x_s^T (full_model), every round.
+#   - "On the fly" overlap (p.4-5) is run sequentially; it changes time only.
 #
 # Deliberate differences from the paper:
-#   - The random direction u is Gaussian (both codebases); the paper's theory
-#     draws it uniformly from a sphere.
+#   - Paper typos resolved: Alg.1 L5 omits h; Alg.1 L7 says g where Eq.5
+#     defines delta/G; Alg.1 L2 and L4 duplicate the client loop; the Eq.7
+#     sign; Table 6 lrs vs Thm 4.1/4.3 and Cor. 4.4; Table 1 "epochs" vs
+#     "rounds".
 #   - Batches of size 1 are skipped (BatchNorm in train mode cannot run them),
 #     as in the reference; no such batch occurs at batch 32 or 256 on MNIST.
 #   - Benchmark settings: 10 clients, one round = one pass over every client's
@@ -65,10 +104,12 @@
 # ------------------------------------------------------------------------------
 import time
 import copy
+import contextlib
 import numpy as np
 import torch
 
 from algos import register_algorithm, FLAlgorithm
+from algos.ho_sfl import _keep_running_stats
 from utils.memory import module_static_bytes
 from models.pretrained import (
     pretrained_resnet18_state_dict, load_pretrained_client,
@@ -76,6 +117,28 @@ from models.pretrained import (
 )
 
 # ------------------------------------------------------------------------------
+def _sphere_scale(model, seed, dist):
+    """Factor that turns the seed's Gaussian draw g into the paper's direction.
+
+    Eq.3 (p.3): u is uniform on the sphere of radius sqrt(d) (d = trainable
+    parameters of the model being perturbed), i.e. u = sqrt(d) * g / ||g||.
+    One extra pass regenerates g from the seed to get ||g|| without storing it.
+    dist='gaussian' (the earlier port) returns 1.0, so u = g exactly."""
+    if dist == 'gaussian':
+        return 1.0
+    rng_state = torch.get_rng_state()
+    torch.manual_seed(seed)
+    sq, d = 0.0, 0
+    with torch.no_grad():
+        for param in model.parameters():
+            if not param.requires_grad:
+                continue
+            u = torch.randn_like(param)
+            sq += u.pow(2).sum().item()   # per-tensor sum; total in Python float64 (MPS has no float64)
+            d += u.numel()
+    torch.set_rng_state(rng_state)
+    return (d / sq) ** 0.5
+
 def _perturb(model, seed, scale_factor):
     rng_state = torch.get_rng_state()
     torch.manual_seed(seed)
@@ -98,7 +161,7 @@ def _zo_update(model, seed, step):
     allocated: no `.grad` buffer is created for any parameter. That matters here
     because client memory is the metric a backprop-free method is measured on,
     and a full-size gradient tensor is precisely the thing it claims not to
-    need."""
+    need. With the sphere direction, callers fold _sphere_scale into `step`."""
     rng_state = torch.get_rng_state()
     torch.manual_seed(seed)
     with torch.no_grad():
@@ -122,6 +185,11 @@ class MU_SplitFed(FLAlgorithm):
         self.eta_g = self.cfg.lr_g
         self.use_pretrained = self.cfg.get('use_pretrained', False)
         self.freeze_bn = self.cfg.get('freeze_bn', False)
+        # NOT SPECIFIED choices (see header); the earlier port is
+        # zo_dist=gaussian, bn_restore_client=false
+        self.zo_dist = str(self.cfg.get('zo_dist', 'sphere'))
+        assert self.zo_dist in ('sphere', 'gaussian'), self.zo_dist
+        self.bn_restore_client = bool(self.cfg.get('bn_restore_client', True))
 
         # Initialization: random by default (benchmark fairness); the vision
         # reference's pretrained + frozen-BN setting is available via config.
@@ -205,7 +273,7 @@ class MU_SplitFed(FLAlgorithm):
                 continue
 
             delta_avg = torch.zeros_like(
-                global_state[key], dtype=torch.float32, device=self.device
+                global_state[key], device=self.device
             )
             for state in state_dicts:
                 delta_avg += (
@@ -273,26 +341,33 @@ class MU_SplitFed(FLAlgorithm):
             def server_steps():
                 for _ in range(self.tau):
                     s_seed = int(np.random.randint(0, 1_000_000))
-                    _perturb(server, s_seed, self.mu)
+                    c_s = _sphere_scale(server, s_seed, self.zo_dist)
+                    _perturb(server, s_seed, self.mu * c_s)
                     with torch.no_grad():
                         loss_p = self.criterion(server(h_fixed), y)
-                    _perturb(server, s_seed, -2 * self.mu)
+                    _perturb(server, s_seed, -2 * self.mu * c_s)
                     with torch.no_grad():
                         loss_n = self.criterion(server(h_fixed), y)
-                    _perturb(server, s_seed, self.mu)            # restore
+                    _perturb(server, s_seed, self.mu * c_s)      # restore
                     scalar_s = (loss_p.item() - loss_n.item()) / (2 * self.mu)
-                    _zo_update(server, s_seed, self.lr_s * scalar_s)
+                    _zo_update(server, s_seed, self.lr_s * scalar_s * c_s)
             timed(i, 'server', server_steps)
 
-            # Eq.4: perturbed forwards h+ and h- (each sent as computed)
+            # Eq.4: perturbed forwards h+ and h- (each sent as computed). Only
+            # the clean h above moves the client's BN running stats; the two
+            # perturbed forwards' updates are undone (NOT SPECIFIED, see header)
             c_seed = int(np.random.randint(0, 1_000_000))
-            _perturb(client, c_seed, self.mu)
-            h_pos = timed(i, 'client', fwd)
-            self.charge_cut_activation(h_pos)
-            _perturb(client, c_seed, -2 * self.mu)
-            h_neg = timed(i, 'client', fwd)
-            self.charge_cut_activation(h_neg)
-            _perturb(client, c_seed, self.mu)                    # restore
+            c_c = _sphere_scale(client, c_seed, self.zo_dist)
+            keep = _keep_running_stats(self, client, i) if self.bn_restore_client \
+                else contextlib.nullcontext()
+            with keep:
+                _perturb(client, c_seed, self.mu * c_c)
+                h_pos = timed(i, 'client', fwd)
+                self.charge_cut_activation(h_pos)
+                _perturb(client, c_seed, -2 * self.mu * c_c)
+                h_neg = timed(i, 'client', fwd)
+                self.charge_cut_activation(h_neg)
+                _perturb(client, c_seed, self.mu * c_c)          # restore
 
             # Eq.6: one scalar from the post-tau server copy
             def evaluate_pm():
@@ -305,7 +380,7 @@ class MU_SplitFed(FLAlgorithm):
             self.charge_cut_scalar(1, direction='down')
 
             # client ZO step, then upload for aggregation (L10-11)
-            timed(i, 'client', lambda: _zo_update(client, c_seed, self.lr_c * scalar_c))
+            timed(i, 'client', lambda: _zo_update(client, c_seed, self.lr_c * scalar_c * c_c))
             self.charge_weights_model(client, 'client', 'up')
 
             with torch.no_grad():

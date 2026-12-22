@@ -41,9 +41,11 @@ REIMPL_FOOTNOTES = {
     'dsl_aux': (
         '†',
         "† AI-assisted no-code reimplementation of DSL-Aux (arXiv:2601.19261), "
-        "adapted from a partial third-party reference implementation "
-        "(juniorfelix998/sl-fl-dgl); not validated against the paper's own "
-        "reported numbers."
+        "written from the paper's Algorithm 1 and cross-checked against the "
+        "co-author's script (juniorfelix998/sl-fl-dgl). Its multi-client "
+        "protocol is not in the paper: one shared client model + aux head is "
+        "relayed client to client, charged as Comm-weights. Not validated "
+        "against the paper's own reported numbers."
     ),
     'han_locloss': (
         '‡',

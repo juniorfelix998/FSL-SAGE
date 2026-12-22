@@ -1458,6 +1458,118 @@ def test_dsl_aux():
               and g['momentum'] == 0.9 and g['weight_decay'] == 1e-4,
               f"{type(opt).__name__} {g}")
 
+# ==============================================================================
+# MU-SplitFed iteration (paper Alg.1, Eq.3-7)
+# ==============================================================================
+class _BNServer(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.bn = nn.BatchNorm2d(CUT_CHANNELS)
+        self.fc = nn.Linear(CUT_CHANNELS * CUT_HW * CUT_HW, NUM_CLASSES)
+
+    def forward(self, x):
+        return torch.log_softmax(self.fc(self.bn(x).flatten(1)), dim=1)
+
+
+def test_mu_splitfed_iteration():
+    print("\n[13] MU-SplitFed iteration vs paper Eq.3 (sphere), Eq.5-7 + BN stats")
+    import copy
+    import algos.mu_splitfed as mu_mod
+    from collections import Counter
+    torch.manual_seed(0)
+
+    # -- Eq.3: u = sqrt(d) g/||g||, regenerated identically from the seed ---
+    net = _BNClient()
+    d = sum(p.numel() for p in net.parameters() if p.requires_grad)
+    c1 = mu_mod._sphere_scale(net, 123, 'sphere')
+    c2 = mu_mod._sphere_scale(net, 123, 'sphere')
+    torch.manual_seed(123)
+    g = torch.cat([torch.randn_like(p).flatten() for p in net.parameters()])
+    check_eq("MU-SplitFed sphere scale is reproducible from the seed", c1, c2)
+    check("MU-SplitFed ||u|| = sqrt(d) on the sphere (Eq.3)",
+          abs((c1 * g).norm().item() / d ** 0.5 - 1) < 1e-5,
+          f"||u||={(c1 * g).norm().item()} sqrt(d)={d ** 0.5}")
+    check_eq("MU-SplitFed zo_dist=gaussian leaves u = g (earlier port)",
+             mu_mod._sphere_scale(net, 123, 'gaussian'), 1.0)
+
+    # -- one grouped iteration, K = 2, lr_c = 0 ----------------------------
+    K, B, tau, eta_g = 2, 4, 2, 0.3
+    cfg = make_cfg('mu_splitfed', K, 1, B, {
+        'tau': tau, 'zo_mu': 5e-3, 'lr_c': 0.0, 'lr_s': 1e-2, 'lr_g': eta_g,
+        'use_pretrained': False, 'freeze_bn': False, 'sampled_clients': K,
+        'zo_dist': 'sphere', 'bn_restore_client': True,
+        'measure_memory': True, 'mem_probe_batches': 10 ** 9,
+    })
+    opt_cfg = OmegaConf.create({'optimizer': {'name': 'sgd',
+                                              'options': {'lr': 0.01}}})
+    server = Server(_BNServer(), opt_cfg, device='cpu')
+    batch, clients = [], []
+    for i in range(K):
+        xs = torch.randn(B, IN_CH, IMG, IMG) + i
+        ys = torch.randint(0, NUM_CLASSES, (B,))
+        loader = DataLoader(TensorDataset(xs, ys), batch_size=B)
+        clients.append(Client(i, loader, _BNClient(), OmegaConf.create({
+            'epoch': 1, 'batch_size': B, **opt_cfg}), device='cpu'))
+        batch.append(((0, i, 0, 0), xs, ys))
+    alg = ALGORITHM_REGISTRY['mu_splitfed'](cfg.algorithm, server, clients, None,
+                                            [1.0 / K] * K, device='cpu')
+    alg.register_meter_params()
+    for c in clients:
+        c.model.train()
+    for srv in alg.servers:
+        srv.model.train()
+
+    g_client = copy.deepcopy(alg.aggregated_client.state_dict())
+    g_server = copy.deepcopy(alg.aggregated_server.state_dict())
+    bn_ref = []
+    for _, x, _ in batch:                       # one clean forward each
+        ref = copy.deepcopy(alg.aggregated_client).train()
+        with torch.no_grad():
+            ref(x)
+        bn_ref.append([b.clone() for b in ref.buffers()])
+
+    zo_calls, scalars = Counter(), []
+    orig_zo, orig_sc = mu_mod._zo_update, alg.charge_cut_scalar
+    mu_mod._zo_update = lambda m, seed, step: (zo_calls.update([id(m)]), orig_zo(m, seed, step))
+    alg.charge_cut_scalar = lambda n, direction: (scalars.append((n, direction)),
+                                                  orig_sc(n, direction=direction))
+    try:
+        alg.group_step(batch)
+    finally:
+        mu_mod._zo_update = orig_zo
+
+    check("MU-SplitFed tau ZO steps per server copy (Eq.5)",
+          all(zo_calls[id(alg.servers[i].model)] == tau for i in range(K)),
+          f"calls={[zo_calls[id(alg.servers[i].model)] for i in range(K)]}")
+    check("MU-SplitFed one ZO step per client (Alg.1 L10)",
+          all(zo_calls[id(clients[i].model)] == 1 for i in range(K)))
+    check_eq("MU-SplitFed one scalar down per client (Eq.6)", scalars, [(1, 'down')] * K)
+    check("MU-SplitFed client BN stats = one clean forward only (h+/h- undone)",
+          all(all(torch.equal(a, b) for a, b in zip(clients[i].model.buffers(), bn_ref[i]))
+              for i in range(K)))
+    check("MU-SplitFed server BN stats still move (no clean server forward)",
+          any(not torch.equal(alg.servers[0].model.state_dict()[k], v)
+              for k, v in g_server.items() if 'running' in k))
+    check("MU-SplitFed lr_c = 0: +/- perturbation restores the client model",
+          all(torch.allclose(p, g_client[k], atol=1e-6)
+              for i in range(K)
+              for k, p in clients[i].model.state_dict().items()
+              if 'running' not in k and torch.is_floating_point(p)))
+
+    # Eq.7 (proof form): x <- x + eta_g * mean_S(x_m - x); integers kept
+    for name, glob, copies, agg in (
+            ('client', g_client, [clients[i].model for i in range(K)], alg.aggregated_client),
+            ('server', g_server, [alg.servers[i].model for i in range(K)], alg.aggregated_server)):
+        ok = True
+        for k, v in glob.items():
+            got = agg.state_dict()[k]
+            if not torch.is_floating_point(v):
+                ok &= torch.equal(got, v)
+                continue
+            want = v + eta_g * sum(m.state_dict()[k] - v for m in copies) / K
+            ok &= torch.allclose(got, want, atol=1e-7)
+        check(f"MU-SplitFed Eq.7 {name}: x + eta_g * mean(x_m - x), int buffers kept", ok)
+
 
 def main():
     print("=" * 74)
@@ -1475,6 +1587,7 @@ def main():
     test_fedsplitx_hetero()
     test_han_locloss()
     test_dsl_aux()
+    test_mu_splitfed_iteration()
 
     print("\n" + "=" * 74)
     if FAILURES:

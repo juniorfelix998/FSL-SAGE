@@ -6,8 +6,8 @@ zo_mu   : 0.005
 lr_c    : 0.005
 lr_s    : 0.01
 lr_g    : 0.3
-# tau, zo_mu, lr_c, lr_s, lr_g: the paper's Table 6 (also the vision
-# reference's conf/mu_splitfed.yaml).
+# zo_mu, lr_c, lr_s, lr_g: the paper's Table 6 (p.32); tau = 2: p.8 and
+# Table 1 (also the vision reference's conf/mu_splitfed.yaml).
 #
 # Benchmark fairness: every method starts from the SAME random init, so the
 # vision reference's ImageNet-pretrained ResNet-18 + frozen BN is off. Set both
@@ -18,3 +18,9 @@ freeze_bn      : false
 # Reported run: batch 256, the batch every method uses. Batch 32 (5 x 32 = 160
 # images per update, as in the paper) diverges on MNIST from random init.
 sampled_clients: 5
+# NOT SPECIFIED by the paper, decided 2026-12-22 (the earlier port was
+# gaussian / false):
+#   zo_dist: direction u on the sqrt(d)-sphere (Eq.3) or Gaussian.
+#   bn_restore_client: only the clean h forward moves client BN stats.
+zo_dist          : sphere
+bn_restore_client: true
